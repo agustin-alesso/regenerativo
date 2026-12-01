@@ -1,0 +1,590 @@
+---
+title: "Regenerative vs conventional alfalfa management: statistical analysis"
+subtitle: "Reanálisis completo desde las planillas crudas"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Código"
+    embed-resources: true
+    df-print: kable
+execute:
+  warning: false
+  message: false
+fig-width: 8
+fig-height: 4.5
+---
+
+# Setup
+
+```{r}
+#| label: setup
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(knitr)
+
+emm_options(lmer.df = "kenward-roger")
+theme_set(theme_bw(base_size = 11))
+lv  <- c("Conventional", "Regenerative")
+pal <- c(Conventional = "#1b6ca8", Regenerative = "#c0392b")
+
+f_past <- "data/Database EAGG Regenerative 01-09-2026.xlsx"
+f_eov  <- "data/Base datos - Monitoreo GRASS EOV Tambo EAGG 07-09-2026.xlsx"
+```
+
+# Diseño y modelos
+
+Esta sección resume las decisiones de análisis y está pensada como base para la sección de Materiales y Métodos.
+
+- **Diseño.** Bloques completos al azar con 3 bloques (lotes 3, 9 y 10) y 2 tratamientos. La unidad experimental es el *strip* (lote × tratamiento), con n = 3 por tratamiento. Las fechas de muestreo son medidas repetidas sobre cada strip. Las define el propio manejo (pastoreo a 8 a 10 o a 14 a 16 nudos), así que no hay tiempos comunes entre tratamientos. El efecto de tratamiento siempre se prueba contra la variación entre strips dentro de bloque (≈ 2 gl); ni el año ni la fecha se usan como réplica.
+- **Submuestras.** Las lecturas múltiples dentro del strip (NDVI 8, altura 4, humedad y temperatura de suelo 8, conteos de plantas 4) se promedian a un valor por strip y fecha. Es una simplificación práctica: no altera la prueba de la media de tratamiento, pero impide analizar la variabilidad dentro del strip. La biomasa proviene de una muestra compuesta de 8 cuadros por strip y fecha.
+- **Variables por evento de pastoreo:** `y ~ trt + (1 | lote) + (1 | lote:trt)`, REML, gl de Kenward-Roger. El estimando es la media por evento de pastoreo, es decir, el estado de la pastura cuando el manejo decide pastorear.
+- **Variables por strip** (producción neta anual, biomasa utilizada anual, frecuencia de pastoreo, utilización como cociente de sumas): un valor por strip, `y ~ trt + lote` (equivale a un t pareado con 3 pares, 2 gl).
+- **Tiempo.** Se trata como continuo a través de variables derivadas por ciclo de rebrote i: intervalo de rebrote = fecha pre_i − fecha post_{i−1}; crecimiento neto = biomasa pre_i − biomasa post_{i−1}; tasa de crecimiento = crecimiento / intervalo. Los totales anuales se normalizan por el período observado en cada strip (desde el primer post-pastoreo hasta la última oferta) × 365, en lugar de cortar por año calendario. El primer ciclo de cada strip se excluye porque no tiene post previo.
+- **Estación** (verano DEF, otoño MAM, invierno JJA, primavera SON; hemisferio sur). Análisis secundario y exploratorio: `y ~ trt * season + (1 | lote) + (1 | lote:trt) + (1 | lote:trt:season)`.
+- **Suelo superficial:** `y ~ trt * momento + (1 | lote) + (1 | lote:trt) + (1 | evento)`, con momento = pre o post pastoreo. La interacción equivale a comparar el delta (post − pre) entre tratamientos.
+- **EOV.** Solo el Año 2 admite inferencia: ISE e indicadores individuales con `y ~ trt + lote` (n = 3). Los indicadores cuya diferencia pareada es idéntica en los 3 lotes no tienen varianza y se reportan como descriptivos. Los 4 procesos y todo el Año 1 son agregados por tratamiento (el mismo valor copiado en cada lote), así que son solo descriptivos.
+- **Reporte.** Media marginal por tratamiento, diferencia Reg − Conv con IC95, P y diferencia relativa (%), sin letras. Los P son exploratorios: no hay corrección por multiplicidad y las variables están correlacionadas por construcción, porque altura, nudos, biomasa y calidad responden a la misma intervención.
+- **Fuera de este reporte:** las propiedades de suelo de línea de base (no están en las planillas) y la producción animal.
+
+# Datos
+
+## Lectura y limpieza
+
+```{r}
+#| label: read
+raw <- read_excel(f_past, sheet = 1, .name_repair = "minimal")
+num <- function(x) suppressWarnings(as.numeric(x))
+cols <- function(pat) sapply(raw[grep(pat, names(raw))], num)
+sub_mean <- function(pat) { r <- rowMeans(cols(pat), na.rm = TRUE); r[is.nan(r)] <- NA; r }
+season_sh <- function(f) {
+  m <- as.integer(format(f, "%m"))
+  factor(case_when(m %in% c(12, 1, 2) ~ "Summer", m %in% 3:5 ~ "Autumn",
+                   m %in% 6:8 ~ "Winter", TRUE ~ "Spring"),
+         levels = c("Summer", "Autumn", "Winter", "Spring"))
+}
+
+d <- tibble(
+  lote   = factor(raw$Lote),
+  trt    = factor(raw$tratamiento, levels = c("convencional", "regenerativo"), labels = lv),
+  tipo   = raw[["tipo muestra"]],
+  fecha  = as.Date(raw[["Fecha muestreo"]]),
+  hm     = num(raw[["kg MS/ha"]]),
+  dm     = num(raw[["% MS"]]),
+  util_db = num(raw[["Eficiencia cosecha"]]),
+  litter = num(raw[["mantillo kg/ha"]]),
+  cp = num(raw$PB), ndf = num(raw$FDN), adf = num(raw$FDA), me = num(raw$EM),
+  nodes  = num(raw[[grep("^Fenolog", names(raw))]]),
+  height = sub_mean("^Altura"),
+  ndvi   = sub_mean("^Indice Verde"),
+  swc    = sub_mean("^Humedad de suelo"),
+  tsoil  = sub_mean("^temp\\. suelo +°C"),
+  # plantas por punto (media de los puntos registrados) por grupo
+  alfalfa = sub_mean("^plantas alfalfa"), fescue = sub_mean("^plantas festuca"),
+  clover  = sub_mean("^plantas trebol"),  chicory = sub_mean("^plantas achicoria"),
+  broadleaf = sub_mean("^malezas hoja ancha"), grassweed = sub_mean("^malezas gramineas")
+)
+stopifnot(!anyNA(d$trt), !anyNA(d$lote), !anyNA(d$fecha))
+
+# El error de tipeo 2026-12-29 del script anterior ya está corregido en esta versión de la planilla
+stopifnot(min(d$fecha) >= as.Date("2024-01-01"), max(d$fecha) <= as.Date("2025-12-31"))
+
+d %>% count(lote, trt, tipo) %>% pivot_wider(names_from = tipo, values_from = n)
+```
+
+## Emparejamiento de eventos
+
+Cada evento de pastoreo tiene una oferta (pre), un remanente (post) y un hand-plucked. El pre y el post se emparejan por orden dentro de cada strip. El post se valida contra la ventana [pre_i, pre_{i+1}), porque algunos pastoreos duraron varios días. El hand-plucked se empareja con la oferta de la misma fecha.
+
+```{r}
+#| label: events
+pre  <- d %>% filter(tipo == "Oferta 5 cm") %>% arrange(lote, trt, fecha)
+post <- d %>% filter(tipo == "Remanente")   %>% arrange(lote, trt, fecha)
+stopifnot(identical(count(pre, lote, trt)$n, count(post, lote, trt)$n))
+
+hp <- d %>% filter(tipo == "Hand-Plucking") %>%
+  select(lote, trt, fecha, dm_hp = dm, cp_hp = cp, ndf_hp = ndf, adf_hp = adf, me_hp = me)
+stopifnot(!anyDuplicated(hp[c("lote", "trt", "fecha")]))
+
+ev <- pre %>%
+  mutate(fecha_post = post$fecha, hm_post = post$hm, ndvi_post = post$ndvi,
+         swc_post = post$swc, tsoil_post = post$tsoil) %>%
+  left_join(hp, by = c("lote", "trt", "fecha")) %>%
+  group_by(lote, trt) %>%
+  mutate(event = row_number(), next_pre = lead(fecha),
+         regrowth_days = as.numeric(fecha - lag(fecha_post)),
+         growth = hm - lag(hm_post),
+         rate   = growth / regrowth_days,
+         mid    = lag(fecha_post) + regrowth_days / 2) %>%
+  ungroup() %>%
+  mutate(strip = interaction(lote, trt, drop = TRUE),
+         evento = interaction(strip, event, drop = TRUE),
+         season = season_sh(fecha),
+         util   = 100 * (1 - hm_post / hm),
+         used   = hm - hm_post,
+         sel_cp = cp_hp - cp, sel_ndf = ndf_hp - ndf, sel_adf = adf_hp - adf,
+         sel_me = me_hp - me, sel_dm = dm_hp - dm)
+
+stopifnot(all(ev$fecha_post >= ev$fecha),
+          all(is.na(ev$next_pre) | ev$fecha_post < ev$next_pre),
+          all(ev$hm_post <= ev$hm))
+
+tibble(
+  `Eventos` = nrow(ev),
+  `Días pre a post (rango)` = paste(range(as.numeric(ev$fecha_post - ev$fecha)), collapse = " a "),
+  `Hand-plucked sin oferta el mismo día` = nrow(anti_join(hp, pre, by = c("lote", "trt", "fecha"))),
+  `Utilización: máx. dif. con columna de la planilla (pp)` =
+    round(max(abs(ev$util - 100 * ev$util_db), na.rm = TRUE), 3),
+  `Ciclos con crecimiento negativo` = sum(ev$growth < 0, na.rm = TRUE)
+)
+```
+
+Los ciclos con crecimiento negativo se conservan tal como vienen (error de muestreo esperable con una sola muestra compuesta); no se truncan.
+
+## Distribución temporal de los eventos
+
+```{r}
+#| label: n-season
+ev %>% count(trt, season) %>% pivot_wider(names_from = season, values_from = n)
+```
+
+# Funciones de análisis
+
+```{r}
+#| label: helpers
+tab_contrast <- function(mod, variable, n) {
+  em <- emmeans(mod, ~ trt)
+  s  <- summary(em)
+  ct <- summary(pairs(em, reverse = TRUE), infer = c(TRUE, TRUE))
+  tibble(Variable = variable, n = n,
+         Conventional = s$emmean[1], Regenerative = s$emmean[2],
+         Difference = ct$estimate, lower = ct$lower.CL, upper = ct$upper.CL,
+         df = ct$df, P = ct$p.value, rel = 100 * ct$estimate / s$emmean[1])
+}
+
+prep <- function(data, var) data %>% filter(!is.na(.data[[var]])) %>% mutate(y = .data[[var]])
+
+fit_event <- function(data, var, label) {
+  dd <- prep(data, var)
+  m  <- lmer(y ~ trt + (1 | lote) + (1 | lote:trt), data = dd)
+  list(tab = tab_contrast(m, label, nrow(dd)) %>% mutate(singular = isSingular(m)), model = m)
+}
+
+fit_strip <- function(data, var, label) {
+  dd <- prep(data, var)
+  m  <- lm(y ~ trt + lote, data = dd)
+  list(tab = tab_contrast(m, label, nrow(dd)) %>% mutate(singular = NA), model = m)
+}
+
+fit_season <- function(data, var, label) {
+  dd <- prep(data, var)
+  m  <- lmer(y ~ trt * season + (1 | lote) + (1 | lote:trt) + (1 | lote:trt:season), data = dd)
+  a  <- anova(m, ddf = "Kenward-Roger")
+  em <- emmeans(m, ~ trt | season)
+  list(anova = tibble(Variable = label, n = nrow(dd),
+                      `P trt` = a["trt", "Pr(>F)"], `P season` = a["season", "Pr(>F)"],
+                      `P trt × season` = a["trt:season", "Pr(>F)"],
+                      `gl trt × season` = a["trt:season", "DenDF"]),
+       emm = as_tibble(summary(em)) %>% mutate(Variable = label),
+       diff = as_tibble(summary(pairs(em, reverse = TRUE), infer = c(TRUE, TRUE))) %>%
+         mutate(Variable = label))
+}
+
+run <- function(data, specs, fitter) {
+  out <- lapply(seq_len(nrow(specs)), function(i) fitter(data, specs$var[i], specs$label[i]))
+  list(tab = bind_rows(lapply(out, `[[`, "tab")),
+       models = setNames(lapply(out, `[[`, "model"), specs$label))
+}
+
+r3 <- function(v) ifelse(is.na(v), "", ifelse(abs(v) >= 100, as.character(round(v)), as.character(signif(v, 3))))
+fmt <- function(tab, rel = TRUE) {
+  out <- tab %>% mutate(
+    across(c(Conventional, Regenerative, Difference), r3),
+    `95% CI` = ifelse(is.na(lower), "", paste0("[", r3(lower), ", ", r3(upper), "]")),
+    `Rel. diff (%)` = round(rel, 1),
+    df = round(df, 1),
+    P = ifelse(is.na(P), "", format.pval(P, digits = 2, eps = 0.001)),
+    singular = ifelse(isTRUE(singular) | singular %in% TRUE, "yes", ""))
+  out %>% select(Variable, n, Conventional, Regenerative, Difference, `95% CI`,
+                 any_of(if (rel) "Rel. diff (%)"), df, P, singular)
+}
+```
+
+En `singular`, "yes" indica que algún componente de varianza se estimó en cero (en general el de bloque). Con 3 bloques es esperable y no invalida la prueba de tratamiento, que se hace contra `lote:trt`.
+
+# Objetivo (i): productividad, estructura y utilización
+
+## Variables por evento de pastoreo
+
+```{r}
+#| label: obj1-event
+spec_i_ev <- tribble(
+  ~var,            ~label,
+  "hm",            "Pre-grazing herbage mass (kg DM/ha)",
+  "hm_post",       "Post-grazing residual (kg DM/ha)",
+  "used",          "Utilised biomass per event (kg DM/ha)",
+  "util",          "Utilisation per event (%)",
+  "litter",        "Litter (kg DM/ha)",
+  "height",        "Sward height (cm)",
+  "nodes",         "Phenological stage (nodes)",
+  "ndvi",          "NDVI pre-grazing",
+  "ndvi_post",     "NDVI post-grazing",
+  "regrowth_days", "Regrowth interval (d)",
+  "rate",          "Growth rate (kg DM/ha/d)"
+)
+res_i_ev <- run(ev, spec_i_ev, fit_event)
+fmt(res_i_ev$tab)
+```
+
+## Variables por strip (totales anualizados)
+
+```{r}
+#| label: obj1-strip
+strip_tab <- ev %>%
+  group_by(lote, trt) %>%
+  summarise(span      = as.numeric(last(fecha) - first(fecha_post)),
+            n_cycles  = sum(!is.na(growth)),
+            net_prod  = sum(growth, na.rm = TRUE) / span * 365,
+            used_ann  = sum(used[-1]) / span * 365,
+            freq      = n_cycles / span * 365,
+            util_ratio = 100 * sum(used) / sum(hm),
+            sum_pre_ann = sum(hm[-1]) / span * 365,
+            .groups = "drop")
+
+spec_i_st <- tribble(
+  ~var,          ~label,
+  "net_prod",    "Net herbage production (kg DM/ha/yr)",
+  "used_ann",    "Utilised biomass (kg DM/ha/yr)",
+  "freq",        "Grazing frequency (events/yr)",
+  "util_ratio",  "Utilisation, ratio of sums (%)",
+  "sum_pre_ann", "Sum of pre-grazing mass (kg DM/ha/yr), previous definition"
+)
+res_i_st <- run(strip_tab, spec_i_st, fit_strip)
+fmt(res_i_st$tab)
+```
+
+```{r}
+#| label: strip-values
+strip_tab %>% mutate(across(where(is.numeric), ~ round(.x, 1)))
+```
+
+La última fila de la tabla de contrastes (suma de biomasa pre-pastoreo) reproduce la definición de "producción" del análisis anterior, solo como referencia. Esa suma cuenta dos veces el remanente que pasa de un ciclo al siguiente, y el remanente es mayor bajo manejo regenerativo. La variable válida es la producción neta. La utilización como cociente de sumas es la principal; la media por evento (tabla anterior) queda como sensibilidad.
+
+## Figuras
+
+```{r}
+#| label: fig-growth
+#| fig-cap: "Net herbage growth rate per regrowth cycle, plotted at the cycle midpoint. Points are strips (shape = paddock); lines are loess smooths with 95% bands."
+ggplot(filter(ev, !is.na(rate)), aes(mid, rate, colour = trt)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_point(aes(shape = lote), alpha = 0.7) +
+  geom_smooth(aes(fill = trt), method = "loess", span = 0.4, alpha = 0.15) +
+  scale_colour_manual(values = pal) + scale_fill_manual(values = pal, guide = "none") +
+  labs(x = NULL, y = expression(Growth~rate~(kg~DM~ha^{-1}~d^{-1})), colour = NULL, shape = "Paddock")
+```
+
+```{r}
+#| label: fig-cumulative
+#| fig-cap: "Cumulative net herbage production and cumulative utilised biomass per strip (one line per paddock × treatment), from the first post-grazing date."
+cum <- ev %>% group_by(lote, trt) %>% arrange(fecha) %>%
+  mutate(g = ifelse(is.na(growth), 0, growth), u = ifelse(event == 1, 0, used),
+         `Net production` = cumsum(g), `Utilised biomass` = cumsum(u)) %>%
+  ungroup()
+start <- ev %>% filter(event == 1) %>%
+  transmute(lote, trt, fecha = fecha_post, `Net production` = 0, `Utilised biomass` = 0)
+bind_rows(start, cum %>% filter(event > 1)) %>%
+  pivot_longer(c(`Net production`, `Utilised biomass`)) %>%
+  ggplot(aes(fecha, value, colour = trt, linetype = lote, group = interaction(lote, trt))) +
+  geom_step() + facet_wrap(~ name) +
+  scale_colour_manual(values = pal) +
+  labs(x = NULL, y = "Cumulative (kg DM/ha)", colour = NULL, linetype = "Paddock")
+```
+
+# Objetivo (ii): valor nutritivo de la oferta y de la dieta seleccionada
+
+El índice de selección es la diferencia hand-plucked − oferta en el mismo evento. Mide cuánto mejora la dieta seleccionada respecto de lo ofrecido. Si es mayor bajo manejo regenerativo, la selectividad compensa en parte la menor calidad de la oferta.
+
+```{r}
+#| label: obj2
+spec_ii <- tribble(
+  ~var,     ~label,
+  "dm",     "Offered: DM (%)",
+  "cp",     "Offered: CP (% DM)",
+  "ndf",    "Offered: NDF (% DM)",
+  "adf",    "Offered: ADF (% DM)",
+  "me",     "Offered: ME (Mcal/kg DM)",
+  "dm_hp",  "Hand-plucked: DM (%)",
+  "cp_hp",  "Hand-plucked: CP (% DM)",
+  "ndf_hp", "Hand-plucked: NDF (% DM)",
+  "adf_hp", "Hand-plucked: ADF (% DM)",
+  "me_hp",  "Hand-plucked: ME (Mcal/kg DM)",
+  "sel_cp", "Selection (HP − offered): CP",
+  "sel_ndf","Selection (HP − offered): NDF",
+  "sel_adf","Selection (HP − offered): ADF",
+  "sel_me", "Selection (HP − offered): ME"
+)
+res_ii <- run(ev, spec_ii, fit_event)
+fmt(res_ii$tab %>% mutate(rel = ifelse(grepl("^Selection", Variable), NA, rel)))
+```
+
+```{r}
+#| label: me-adf
+me_fit <- lm(me ~ adf, data = d)
+c(round(coef(me_fit), 4), R2 = round(summary(me_fit)$r.squared, 4))
+```
+
+En la planilla, la EM es una función lineal exacta de la FDA (R² = 1): el laboratorio la estima a partir de FDA. Por eso sus P coinciden en el análisis por estación, y en el manuscrito no deberían presentarse como dos evidencias independientes.
+
+```{r}
+#| label: fig-quality
+#| fig-cap: "Crude protein and metabolisable energy of offered herbage and of the hand-plucked diet over the trial. Points are strips; lines are loess smooths with 95% bands."
+#| fig-height: 6
+ev %>%
+  select(lote, trt, fecha, cp, me, cp_hp, me_hp) %>%
+  pivot_longer(c(cp, me, cp_hp, me_hp)) %>%
+  filter(!is.na(value)) %>%
+  mutate(source = ifelse(grepl("_hp", name), "Hand-plucked", "Offered"),
+         var = ifelse(grepl("^cp", name), "CP (% DM)", "ME (Mcal/kg DM)")) %>%
+  ggplot(aes(fecha, value, colour = trt)) +
+  geom_point(alpha = 0.6, size = 1.2) +
+  geom_smooth(aes(fill = trt), method = "loess", span = 0.4, alpha = 0.15) +
+  facet_grid(var ~ source, scales = "free_y") +
+  scale_colour_manual(values = pal) + scale_fill_manual(values = pal, guide = "none") +
+  labs(x = NULL, y = NULL, colour = NULL)
+```
+
+# Análisis secundario: estación
+
+Es exploratorio. Pregunta si la diferencia entre manejos cambia con la estación. Para la tasa de crecimiento y el intervalo de rebrote, la estación se asigna según el punto medio del ciclo; para el resto, según la fecha del pastoreo.
+
+```{r}
+#| label: season
+spec_season <- bind_rows(spec_i_ev, spec_ii %>% filter(!grepl("^Selection", label)))
+ev_cycle <- ev %>% mutate(season = season_sh(mid))
+res_season <- lapply(seq_len(nrow(spec_season)), function(i) {
+  dat <- if (spec_season$var[i] %in% c("rate", "regrowth_days")) ev_cycle else ev
+  tryCatch(fit_season(dat, spec_season$var[i], spec_season$label[i]), error = function(e) NULL)
+})
+res_season <- Filter(Negate(is.null), res_season)
+bind_rows(lapply(res_season, `[[`, "anova")) %>%
+  mutate(across(starts_with("P"), ~ format.pval(.x, digits = 2, eps = 0.001)),
+         `gl trt × season` = round(`gl trt × season`, 1))
+```
+
+```{r}
+#| label: fig-season
+#| fig-cap: "Seasonal marginal means (± 95% CI) by treatment from the treatment × season model: growth rate, offered CP and offered ME."
+#| fig-height: 3.5
+keep <- c("Growth rate (kg DM/ha/d)", "Offered: CP (% DM)", "Offered: ME (Mcal/kg DM)")
+bind_rows(lapply(res_season, `[[`, "emm")) %>%
+  filter(Variable %in% keep) %>%
+  mutate(Variable = factor(Variable, keep)) %>%
+  ggplot(aes(season, emmean, colour = trt)) +
+  geom_pointrange(aes(ymin = lower.CL, ymax = upper.CL), position = position_dodge(0.4)) +
+  facet_wrap(~ Variable, scales = "free_y") +
+  scale_colour_manual(values = pal) + labs(x = NULL, y = NULL, colour = NULL)
+```
+
+# Objetivo (iii): salud del ecosistema (GRASS/EOV)
+
+```{r}
+#| label: eov-read
+eov <- read_excel(f_eov, sheet = "Datos") %>%
+  mutate(year = `Año`,
+         trt  = factor(Tratamiento, levels = c("Convencional", "Regenerativo"), labels = lv),
+         lote = factor(Lote),
+         fecha = as.Date(as.numeric(Fecha), origin = "1899-12-30"))
+stopifnot(!anyNA(eov$trt))
+ind_cols  <- names(eov)[5:20]
+proc_cols <- c("IndCicloAgua_pct", "IndCicloMineral_pct", "IndFlujoEnergia_pct", "IndDinComunidades_pct")
+
+eov %>% distinct(year, fecha, lote) %>% group_by(year, fecha) %>%
+  summarise(Lotes = paste(sort(as.character(unique(lote))), collapse = ", "), .groups = "drop")
+```
+
+## Año 2: comparación entre manejos
+
+```{r}
+#| label: eov-y2
+y2 <- eov %>% filter(year == "Año 2")
+eov_test <- function(v) {
+  w <- y2 %>% select(lote, trt, y = all_of(v)) %>% pivot_wider(names_from = trt, values_from = y)
+  dif <- w$Regenerative - w$Conventional
+  if (sd(dif) == 0)
+    return(tibble(Variable = v, n = 6, Conventional = mean(w$Conventional),
+                  Regenerative = mean(w$Regenerative), Difference = mean(dif),
+                  lower = NA, upper = NA, df = NA, P = NA, rel = NA, singular = NA))
+  fit_strip(y2, v, v)$tab
+}
+res_eov <- bind_rows(lapply(c("ISE2", ind_cols), eov_test))
+fmt(res_eov, rel = FALSE)
+```
+
+Las filas sin IC ni P tienen la misma diferencia en los 3 lotes (varianza cero), así que no se pueden testear. Se reportan como descriptivas.
+
+```{r}
+#| label: fig-eov
+#| fig-cap: "Ecosystem Health Index (ISE) at the second assessment (3 Nov 2025). Lines join the two strips of each paddock."
+#| fig-width: 4
+#| fig-height: 4
+ggplot(y2, aes(trt, ISE2, group = lote)) +
+  geom_line(colour = "grey60") + geom_point(aes(colour = trt), size = 3) +
+  geom_text(aes(label = lote), nudge_x = 0.12, size = 3) +
+  geom_hline(yintercept = 60, linetype = 2, colour = "grey40") +
+  scale_colour_manual(values = pal, guide = "none") +
+  labs(x = NULL, y = "ISE (points)")
+```
+
+## Procesos y línea de base (descriptivo)
+
+```{r}
+#| label: eov-desc
+chk <- eov %>% group_by(year, trt) %>%
+  summarise(across(all_of(proc_cols), n_distinct), ise = n_distinct(ISE2), .groups = "drop")
+stopifnot(all(chk[proc_cols] == 1))
+eov %>% group_by(year, trt) %>%
+  summarise(Paddocks = paste(sort(as.character(lote)), collapse = ", "),
+            `ISE (mean)` = round(mean(ISE2), 1),
+            `ISE replicated by paddock` = n_distinct(ISE2) > 1,
+            across(all_of(proc_cols), ~ round(100 * first(.x))), .groups = "drop") %>%
+  rename(`Water cycle (%)` = IndCicloAgua_pct, `Mineral cycle (%)` = IndCicloMineral_pct,
+         `Energy flow (%)` = IndFlujoEnergia_pct, `Community dynamics (%)` = IndDinComunidades_pct)
+```
+
+```{r}
+#| label: fig-proc
+#| fig-cap: "Ecosystem process scores (% of ecoregion potential) by treatment and assessment. Treatment-level aggregates without paddock replication; descriptive only."
+#| fig-height: 3.5
+eov %>% group_by(year, trt) %>% summarise(across(all_of(proc_cols), first), .groups = "drop") %>%
+  pivot_longer(all_of(proc_cols)) %>%
+  mutate(name = factor(name, proc_cols, c("Water cycle", "Mineral cycle", "Energy flow", "Community dynamics"))) %>%
+  ggplot(aes(name, 100 * value, fill = trt)) +
+  geom_col(position = position_dodge(0.8), width = 0.7) +
+  facet_wrap(~ year) + scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "% of ecoregion potential", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+# Variables complementarias
+
+## Humedad y temperatura del suelo superficial
+
+```{r}
+#| label: soil
+soil <- bind_rows(
+  ev %>% transmute(lote, trt, evento, momento = "Pre",  swc = swc,      tsoil = tsoil),
+  ev %>% transmute(lote, trt, evento, momento = "Post", swc = swc_post, tsoil = tsoil_post)) %>%
+  mutate(momento = factor(momento, c("Pre", "Post")))
+
+fit_soil <- function(var, label) {
+  dd <- prep(soil, var)
+  m  <- lmer(y ~ trt * momento + (1 | lote) + (1 | lote:trt) + (1 | evento), data = dd)
+  a  <- anova(m, ddf = "Kenward-Roger")
+  by_m  <- summary(pairs(emmeans(m, ~ trt | momento), reverse = TRUE), infer = c(TRUE, TRUE))
+  delta <- summary(pairs(emmeans(m, ~ momento | trt), reverse = TRUE), infer = c(TRUE, TRUE))
+  list(
+    tab = tibble(Variable = label, n = nrow(dd),
+                 Contrast = c(paste("Reg − Conv,", by_m$momento), paste("Post − Pre,", delta$trt)),
+                 Estimate = signif(c(by_m$estimate, delta$estimate), 3),
+                 `95% CI` = paste0("[", signif(c(by_m$lower.CL, delta$lower.CL), 3), ", ",
+                                   signif(c(by_m$upper.CL, delta$upper.CL), 3), "]"),
+                 P = format.pval(c(by_m$p.value, delta$p.value), digits = 2, eps = 0.001),
+                 `P trt × momento` = format.pval(a["trt:momento", "Pr(>F)"], digits = 2, eps = 0.001)),
+    model = m)
+}
+res_soil <- list(fit_soil("swc", "Soil water content (m3/m3)"), fit_soil("tsoil", "Soil temperature (°C)"))
+bind_rows(lapply(res_soil, `[[`, "tab"))
+```
+
+## Composición botánica
+
+Hay pocos registros (`r sum(!is.na(ev$alfalfa))` eventos con conteos, con muy pocas fechas por strip), así que el análisis es exploratorio. Para cada grupo se calcula su proporción sobre el total de plantas contadas (media por punto), con el modelo base.
+
+**Duda sobre los datos.** En 2024 las ausencias se cargaron como 0, pero en 2025 hay celdas vacías en grupos que sí tienen datos en otros puntos del mismo evento. Acá un vacío se trata como "no registrado". Si significa 0, cambian los totales y las proporciones.
+
+```{r}
+#| label: botany
+groups <- c(alfalfa = "Alfalfa", fescue = "Tall fescue", clover = "Clover", chicory = "Chicory",
+            broadleaf = "Broadleaf weeds", grassweed = "Grass weeds")
+bot <- ev %>% filter(!is.na(alfalfa)) %>%
+  mutate(total = rowSums(across(all_of(names(groups))), na.rm = TRUE),
+         across(all_of(names(groups)), ~ 100 * .x / total, .names = "p_{.col}"))
+bot %>% count(lote, trt) %>% pivot_wider(names_from = trt, values_from = n, values_fill = 0)
+
+spec_bot <- tibble(var = paste0("p_", names(groups)), label = paste0(groups, " (% of plants)"))
+res_bot <- run(bot, spec_bot, fit_event)
+fmt(res_bot$tab, rel = FALSE)
+```
+
+# Resumen de efectos
+
+```{r}
+#| label: fig-forest
+#| fig-cap: "Relative difference Regenerative − Conventional (% of the conventional mean) with 95% CI. The CI is the CI of the absolute difference divided by the conventional mean (it ignores uncertainty in the denominator). Selection indices and EOV indicators are not shown."
+#| fig-height: 7
+forest <- bind_rows(
+  res_i_ev$tab %>% mutate(Group = "Sward and utilisation (per event)"),
+  res_i_st$tab %>% filter(!grepl("previous", Variable)) %>% mutate(Group = "Annual (per strip)"),
+  res_ii$tab %>% filter(!grepl("^Selection", Variable)) %>% mutate(Group = "Nutritive value")) %>%
+  mutate(lo = 100 * lower / Conventional, hi = 100 * upper / Conventional,
+         Variable = factor(Variable, rev(unique(Variable))))
+ggplot(forest, aes(rel, Variable)) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.2) +
+  geom_point(aes(colour = P < 0.05), size = 2) +
+  facet_grid(Group ~ ., scales = "free_y", space = "free_y") +
+  scale_colour_manual(values = c(`TRUE` = "#c0392b", `FALSE` = "grey40"), name = "P < 0.05") +
+  labs(x = "Regenerative − Conventional (% of conventional)", y = NULL) +
+  theme(strip.text.y = element_text(angle = 0))
+```
+
+# Diagnóstico de modelos
+
+```{r}
+#| label: diag
+#| fig-height: 12
+mods <- c(res_i_ev$models, res_ii$models)
+diag <- bind_rows(lapply(names(mods), function(n)
+  tibble(Variable = n, fitted = fitted(mods[[n]]), resid = resid(mods[[n]], scaled = TRUE))))
+ggplot(diag, aes(sample = resid)) + stat_qq(size = 0.6) + stat_qq_line(colour = "red") +
+  facet_wrap(~ Variable, scales = "free", ncol = 5) +
+  labs(x = "Theoretical quantiles", y = "Scaled residuals") +
+  theme(strip.text = element_text(size = 7))
+```
+
+```{r}
+#| label: diag2
+#| fig-height: 12
+ggplot(diag, aes(fitted, resid)) + geom_point(size = 0.6, alpha = 0.6) +
+  geom_hline(yintercept = 0, colour = "red") +
+  facet_wrap(~ Variable, scales = "free", ncol = 5) +
+  labs(x = "Fitted", y = "Scaled residuals") +
+  theme(strip.text = element_text(size = 7))
+```
+
+# Hallazgos sobre los datos
+
+- **Fechas:** todas caen entre 2024-01-01 y 2025-12-31. El error de tipeo (2026-12-29) que corregía el script anterior ya está corregido en la planilla.
+- **Fecha de la línea de base EOV:** la planilla dice `r format(min(eov$fecha))`, mientras que el manuscrito habla de febrero de 2024. Hay que confirmar cuál es la correcta.
+- **Lotes de la línea de base EOV:** el Año 1 se evaluó en los lotes 6, 9 y 10, y el Año 2 en los lotes 3, 9 y 10. Además, los valores del Año 1 son agregados por tratamiento copiados en cada lote. No es posible analizar el cambio entre evaluaciones.
+- **Procesos EOV:** están agregados por tratamiento en ambos años; solo el ISE y los indicadores individuales del Año 2 varían entre lotes.
+- **Duración del pastoreo:** algunos pastoreos duraron hasta `r max(as.numeric(ev$fecha_post - ev$fecha))` días entre la oferta y el remanente. La tasa de crecimiento usa la fecha del remanente como inicio del rebrote.
+- **Botánica:** criterio inconsistente entre años para las ausencias (0 vs celda vacía).
+- **Calidad del remanente:** la planilla tiene `r sum(!is.na(post$cp))` registros de calidad del remanente; no se analizan.
+
+# Session info
+
+```{r}
+#| label: session
+sessionInfo()
+```
