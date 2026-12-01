@@ -1,0 +1,8 @@
+# Rendered outputs
+reanalisis.html
+*_files/
+.quarto/
+
+# Office lock files
+.~lock.*#
+~$*
